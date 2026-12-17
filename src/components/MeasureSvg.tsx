@@ -502,54 +502,80 @@ export const MeasureSvg: React.FC<MeasureSvgProps> = ({
             const rightLimit = Math.max(leftInset + 20, formatWidth - 8);
             const totalSpan = rightLimit - leftInset;
 
-            // Whole-measure √2 optical spacing (standard MuseScore/LilyPond engraving law):
-            // Every 8th note in the measure has the exact same width, every 16th note has
-            // the exact same width (8th = √2 ≈ 1.41x of 16th), with a tiny beat-boundary nudge.
+            // 1. Strictly equal width for every beat (1->2 == 2->3 == 3->4 == 4->end)
+            // 2. Inside each beat, distribute events by √2 optical spacing (duration^0.5)
+            //    without ever pushing across beat boundaries.
             const beatTicks = (48 * 4) / effectiveTimeSig.beatValue;
-            const segWeights: number[] = [];
+            const numBeats = Math.max(1, Math.round(measureTicks / beatTicks));
+            const beatWidth = totalSpan / numBeats;
 
-            if (sortedTicks[0] > 0) {
-              segWeights.push(Math.pow(sortedTicks[0], 0.5));
-            }
-            for (let i = 0; i < sortedTicks.length; i++) {
-              const t = sortedTicks[i];
-              const nextT = i + 1 < sortedTicks.length ? sortedTicks[i + 1] : measureTicks;
-              const dur = Math.max(1, nextT - t);
-              const crossesBeat =
-                i + 1 < sortedTicks.length &&
-                Math.floor(t / beatTicks) !== Math.floor(nextT / beatTicks);
-              segWeights.push(Math.pow(dur, 0.5) + (crossesBeat ? 0.35 : 0));
+            const ticksByBeat: number[][] = Array.from({ length: numBeats }, () => []);
+            for (const t of sortedTicks) {
+              const bIdx = Math.min(numBeats - 1, Math.floor(t / beatTicks));
+              ticksByBeat[bIdx].push(t);
             }
 
-            const totalW = segWeights.reduce((a, b) => a + b, 0);
-            let accumW = sortedTicks[0] > 0 ? segWeights[0] : 0;
-            let segPtr = sortedTicks[0] > 0 ? 1 : 0;
+            const tickToComputedX = new Map<number, number>();
+            for (let bIdx = 0; bIdx < numBeats; bIdx++) {
+              const bTicks = ticksByBeat[bIdx];
+              if (bTicks.length === 0) continue;
 
-            const xs = sortedTicks.map(() => {
-              const x = leftInset + (accumW / totalW) * totalSpan;
-              accumW += segWeights[segPtr++];
-              return x;
-            });
+              const beatStartTick = bIdx * beatTicks;
+              const beatEndTick = (bIdx + 1) * beatTicks;
+              const beatStartX = leftInset + bIdx * beatWidth;
 
-            // Prevent overlapping noteheads on very dense 16th/32nd passages
-            const minGap = Math.min(13.5, totalSpan / Math.max(1, sortedTicks.length));
-            for (let i = 1; i < xs.length; i++) {
-              if (xs[i] < xs[i - 1] + minGap) {
-                xs[i] = xs[i - 1] + minGap;
+              // Build duration segments within this single beat
+              const segTicks: number[] = [];
+              if (bTicks[0] > beatStartTick) {
+                segTicks.push(bTicks[0] - beatStartTick);
               }
-            }
-            if (xs[xs.length - 1] > rightLimit) {
-              xs[xs.length - 1] = rightLimit;
-              for (let i = xs.length - 2; i >= 0; i--) {
-                if (xs[i] > xs[i + 1] - minGap) {
-                  xs[i] = xs[i + 1] - minGap;
+              for (let i = 0; i < bTicks.length; i++) {
+                const nextT = i + 1 < bTicks.length ? bTicks[i + 1] : beatEndTick;
+                segTicks.push(Math.max(1, nextT - bTicks[i]));
+              }
+
+              // √2 optical weights strictly inside this beat
+              const segWeights = segTicks.map((d) => Math.pow(d, 0.5));
+              const totalW = segWeights.reduce((a, b) => a + b, 0);
+
+              let accumW = 0;
+              let segPtr = 0;
+              if (bTicks[0] > beatStartTick) {
+                accumW += segWeights[0];
+                segPtr = 1;
+              }
+
+              const localXs: number[] = [];
+              for (let i = 0; i < bTicks.length; i++) {
+                localXs.push(beatStartX + (accumW / totalW) * beatWidth);
+                accumW += segWeights[segPtr++];
+              }
+
+              // Intra-beat collision guard only (never crosses into next beat)
+              const beatMaxX = beatStartX + beatWidth - 6;
+              const localMinGap = Math.min(12.5, (beatWidth - 6) / Math.max(1, bTicks.length));
+              for (let i = 1; i < localXs.length; i++) {
+                if (localXs[i] < localXs[i - 1] + localMinGap) {
+                  localXs[i] = localXs[i - 1] + localMinGap;
                 }
               }
+              if (localXs[localXs.length - 1] > beatMaxX) {
+                localXs[localXs.length - 1] = beatMaxX;
+                for (let i = localXs.length - 2; i >= 1; i--) {
+                  if (localXs[i] > localXs[i + 1] - localMinGap) {
+                    localXs[i] = localXs[i + 1] - localMinGap;
+                  }
+                }
+              }
+
+              bTicks.forEach((t, i) => tickToComputedX.set(t, localXs[i]));
             }
 
-            sortedTicks.forEach((t, idx) => {
+            sortedTicks.forEach((t) => {
+              const x = tickToComputedX.get(t);
+              if (x === undefined) return;
               const tcs = tickContextsByTick.get(t)!;
-              tcs.forEach((tc) => tc.setX(xs[idx]));
+              tcs.forEach((tc) => tc.setX(x));
             });
           }
         }

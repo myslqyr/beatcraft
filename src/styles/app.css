@@ -394,6 +394,11 @@ body,
   align-items: flex-start;
 }
 
+.vexflow-layer svg {
+  display: block;
+  overflow: visible;
+}
+
 .sheet-footer-actions {
   display: flex;
   justify-content: center;

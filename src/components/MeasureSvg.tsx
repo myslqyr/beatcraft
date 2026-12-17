@@ -1,9 +1,25 @@
-import React, { useMemo, useState } from 'react';
+import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  DRUM_KIT_MAP,
-  DURATION_MAP,
-  SLOT_TO_DEFAULT_PIECE,
-} from '../constants/drumKit';
+  Articulation,
+  BarlineType,
+  Beam,
+  Dot,
+  Formatter,
+  Fraction,
+  GraceNote,
+  GraceNoteGroup,
+  ModifierPosition,
+  Parenthesis,
+  Renderer,
+  RepeatNote,
+  Stave,
+  StaveNote,
+  Tuplet,
+  Voice,
+  VoiceMode,
+  VoltaType,
+} from 'vexflow';
+import { DRUM_KIT_MAP, SLOT_TO_DEFAULT_PIECE } from '../constants/drumKit';
 import {
   DrumNote,
   DrumPieceId,
@@ -13,7 +29,6 @@ import {
   TimeSignature,
 } from '../types/score';
 import {
-  BeamGroup,
   ChordEvent,
   getDurationTicks,
   getMeasureTicks,
@@ -21,19 +36,94 @@ import {
   RestEvent,
 } from '../utils/rhythm';
 
-export const LINE_SPACING = 10;
-export const HALF_SPACE = LINE_SPACING / 2;
-export const TOP_LINE_Y = 64;
-export const BOTTOM_LINE_Y = TOP_LINE_Y + 4 * LINE_SPACING; // 104
-export const MEASURE_HEIGHT = 154;
+export const MEASURE_HEIGHT = 152;
+const STAVE_Y = 16;
+const LINE_SPACING = 10;
+const VF_SCALE_X = 0.96;
+const VF_SCALE_Y = 0.96;
 
-export function slotToY(slot: number): number {
-  return TOP_LINE_Y + slot * HALF_SPACE;
+/** Maps our DrumPieceId to VexFlow percussion-clef key + Bravura SMuFL notehead suffix */
+const DRUM_VEX_KEY: Record<DrumPieceId, string> = {
+  crash: 'a/5/x3',          // Circled X on ledger line above top line
+  'hihat-closed': 'g/5/x2', // Bold X on space above top line
+  'hihat-open': 'g/5/x2',   // Bold X + open circle articulation
+  ride: 'f/5/x2',           // Bold X on top line
+  'ride-bell': 'f/5/d2',    // Diamond notehead on top line (standard ride bell)
+  'tom-high': 'e/5',        // Normal notehead on top space
+  'tom-mid': 'd/5',         // Normal notehead on 4th line
+  snare: 'c/5',             // Normal notehead on 3rd space
+  'snare-rim': 'c/5/x2',    // Bold X on 3rd space
+  'tom-floor': 'a/4',       // Normal notehead on 2nd space
+  kick: 'f/4',              // Normal notehead on 1st space
+  'hihat-pedal': 'd/4/x2',  // Bold X below bottom line
+};
+
+const DURATION_TO_VEX: Record<NoteDuration, string> = {
+  whole: 'w',
+  half: 'h',
+  quarter: 'q',
+  eighth: '8',
+  sixteenth: '16',
+  thirtysecond: '32',
+};
+
+interface TickAnchor {
+  tick: number;
+  x: number;
 }
 
-export function yToSlot(y: number): number {
-  const raw = Math.round((y - TOP_LINE_Y) / HALF_SPACE);
-  return Math.max(-2, Math.min(9, raw));
+interface HitNote {
+  id: string;
+  x: number;
+  y: number;
+}
+
+interface LayoutGeometry {
+  topLineY: number;
+  bottomLineY: number;
+  noteStartX: number;
+  noteEndX: number;
+  anchors: TickAnchor[];
+  hitNotes: HitNote[];
+}
+
+function interpolateX(tick: number, anchors: TickAnchor[], fallbackStart: number, fallbackEnd: number, measureTicks: number): number {
+  if (anchors.length === 0) {
+    return fallbackStart + (tick / measureTicks) * Math.max(20, fallbackEnd - fallbackStart);
+  }
+  if (tick <= anchors[0].tick) return anchors[0].x;
+  if (tick >= anchors[anchors.length - 1].tick) return anchors[anchors.length - 1].x;
+
+  for (let i = 0; i < anchors.length - 1; i++) {
+    const a = anchors[i];
+    const b = anchors[i + 1];
+    if (tick >= a.tick && tick <= b.tick) {
+      if (b.tick === a.tick) return a.x;
+      const ratio = (tick - a.tick) / (b.tick - a.tick);
+      return a.x + ratio * (b.x - a.x);
+    }
+  }
+  return anchors[anchors.length - 1].x;
+}
+
+function inverseInterpolateTick(x: number, anchors: TickAnchor[], fallbackStart: number, fallbackEnd: number, measureTicks: number): number {
+  if (anchors.length < 2) {
+    const ratio = Math.max(0, Math.min(1, (x - fallbackStart) / Math.max(20, fallbackEnd - fallbackStart)));
+    return ratio * measureTicks;
+  }
+  if (x <= anchors[0].x) return anchors[0].tick;
+  if (x >= anchors[anchors.length - 1].x) return anchors[anchors.length - 1].tick;
+
+  for (let i = 0; i < anchors.length - 1; i++) {
+    const a = anchors[i];
+    const b = anchors[i + 1];
+    if (x >= a.x && x <= b.x) {
+      if (b.x === a.x) return a.tick;
+      const ratio = (x - a.x) / (b.x - a.x);
+      return a.tick + ratio * (b.tick - a.tick);
+    }
+  }
+  return measureTicks;
 }
 
 interface MeasureSvgProps {
@@ -56,6 +146,7 @@ interface MeasureSvgProps {
   isInLoopRange: boolean;
   cursorTick: number | null;
   playheadTick: number | null;
+  fontReadyTick: number;
   onSelectMeasure: (measureIndex: number) => void;
   onSelectNote: (measureIndex: number, noteId: string) => void;
   onPlaceNote: (measureIndex: number, tick: number, piece: DrumPieceId) => void;
@@ -83,12 +174,22 @@ export const MeasureSvg: React.FC<MeasureSvgProps> = ({
   isInLoopRange,
   cursorTick,
   playheadTick,
+  fontReadyTick,
   onSelectMeasure,
   onSelectNote,
   onPlaceNote,
   onPlaceRest,
   onDeleteNote,
 }) => {
+  const vfContainerRef = useRef<HTMLDivElement | null>(null);
+  const [geom, setGeom] = useState<LayoutGeometry>({
+    topLineY: STAVE_Y + 40,
+    bottomLineY: STAVE_Y + 80,
+    noteStartX: 20,
+    noteEndX: width - 16,
+    anchors: [],
+    hitNotes: [],
+  });
   const [hoverInfo, setHoverInfo] = useState<{
     tick: number;
     piece: DrumPieceId;
@@ -97,16 +198,6 @@ export const MeasureSvg: React.FC<MeasureSvgProps> = ({
   } | null>(null);
 
   const measureTicks = getMeasureTicks(effectiveTimeSig);
-
-  // Horizontal content padding inside the measure
-  const clefWidth = isFirstInSystem ? 26 : 0;
-  const timeSigWidth = showTimeSig ? 24 : 0;
-  const repeatStartPad = measure.repeatStart ? 10 : 0;
-  const leftPad = 14 + clefWidth + timeSigWidth + repeatStartPad;
-  const rightPad = measure.repeatEnd ? 22 : isLastMeasure ? 18 : 14;
-  const usableWidth = Math.max(40, width - leftPad - rightPad);
-
-  const tickToX = (tick: number) => leftPad + (tick / measureTicks) * usableWidth;
 
   const handsLayout = useMemo(
     () =>
@@ -124,16 +215,414 @@ export const MeasureSvg: React.FC<MeasureSvgProps> = ({
     [measure.notes, measure.isMeasureRepeat, measureTicks, effectiveTimeSig, twoVoiceMode]
   );
 
-  // Map chord ticks that belong to beam groups so we don't draw individual flags on them
-  const beamedChordKeys = useMemo(() => {
-    const set = new Set<string>();
-    for (const bg of [...handsLayout.beamGroups, ...feetLayout.beamGroups]) {
-      for (const ch of bg.chords) {
-        set.add(`${bg.voice}:${ch.tick}`);
+  // Render VexFlow SVG whenever measure data, layout width, or font state changes
+  useLayoutEffect(() => {
+    const container = vfContainerRef.current;
+    if (!container) return;
+    container.innerHTML = '';
+
+    const renderer = new Renderer(container, Renderer.Backends.SVG);
+    renderer.resize(width, MEASURE_HEIGHT);
+    const context = renderer.getContext();
+    context.scale(VF_SCALE_X, VF_SCALE_Y);
+    context.setFont('Academico', 11);
+
+    const svgEl = container.querySelector('svg');
+    if (svgEl) {
+      svgEl.setAttribute('preserveAspectRatio', 'none');
+    }
+
+    const logicalWidth = width / VF_SCALE_X;
+    const stave = new Stave(0, STAVE_Y, logicalWidth, {
+      spaceAboveStaffLn: 4,
+      spaceBelowStaffLn: 3,
+      spacingBetweenLinesPx: LINE_SPACING,
+    });
+
+    // Seamless barlines across a row: only draw left barline on first measure of a system (or repeat start)
+    stave.setBegBarType(
+      measure.repeatStart
+        ? BarlineType.REPEAT_BEGIN
+        : isFirstInSystem
+        ? BarlineType.SINGLE
+        : BarlineType.NONE
+    );
+    stave.setEndBarType(
+      measure.repeatEnd
+        ? BarlineType.REPEAT_END
+        : isLastMeasure
+        ? BarlineType.END
+        : BarlineType.SINGLE
+    );
+
+    if (isFirstInSystem) {
+      stave.addClef('percussion');
+    }
+    if (showTimeSig) {
+      stave.addTimeSignature(`${effectiveTimeSig.beats}/${effectiveTimeSig.beatValue}`);
+    }
+    if (measure.ending) {
+      stave.setVoltaType(VoltaType.BEGIN_END, `${measure.ending}.`, 16);
+    }
+    if (measure.tempo) {
+      stave.setTempo({ duration: 'q', bpm: measure.tempo }, -6);
+    }
+
+    stave.setContext(context).draw();
+
+    const topLineY = stave.getYForLine(0) * VF_SCALE_Y;
+    const bottomLineY = stave.getYForLine(4) * VF_SCALE_Y;
+    const noteStartX = stave.getNoteStartX();
+    const noteEndX = stave.getNoteEndX();
+
+    const tickToXMap = new Map<number, number>();
+    const renderedNotesMeta: Array<{ vfNote: StaveNote; chord: ChordEvent }> = [];
+
+    // Helper to build VexFlow voice from our sorted chords + auto-rests
+    const buildVoice = (
+      chords: ChordEvent[],
+      rests: RestEvent[],
+      voiceId: 'hands' | 'feet'
+    ): {
+      voice: Voice;
+      beams: Beam[];
+      tuplets: Tuplet[];
+      tickedNotes: Array<{ tick: number; vfNote: StaveNote }>;
+    } | null => {
+      type Item =
+        | { kind: 'chord'; tick: number; chord: ChordEvent }
+        | { kind: 'rest'; tick: number; rest: RestEvent };
+
+      const items: Item[] = [
+        ...chords.map((chord) => ({ kind: 'chord' as const, tick: chord.tick, chord })),
+        ...rests.map((rest) => ({ kind: 'rest' as const, tick: rest.tick, rest })),
+      ].sort((a, b) => a.tick - b.tick);
+
+      if (items.length === 0) return null;
+
+      const stemDir = !twoVoiceMode || voiceId === 'hands' ? 1 : -1;
+      const tickables: StaveNote[] = [];
+      const tickedNotes: Array<{ tick: number; vfNote: StaveNote }> = [];
+      const tuplets: Tuplet[] = [];
+      let tripletBuf: StaveNote[] = [];
+
+      const flushTriplet = () => {
+        if (tripletBuf.length === 3) {
+          tuplets.push(
+            new Tuplet(tripletBuf, {
+              numNotes: 3,
+              notesOccupied: 2,
+              location: stemDir === 1 ? Tuplet.LOCATION_TOP : Tuplet.LOCATION_BOTTOM,
+            })
+          );
+        }
+        tripletBuf = [];
+      };
+
+      for (const item of items) {
+        if (item.kind === 'rest') {
+          flushTriplet();
+          const r = item.rest;
+          const baseDur = DURATION_TO_VEX[r.duration];
+          const durStr = `${baseDur}${r.dotted ? 'd' : ''}r`;
+          const restKey = r.isWholeMeasureRest
+            ? 'd/5'
+            : twoVoiceMode && voiceId === 'feet'
+            ? 'f/4'
+            : 'd/5';
+
+          const vfRest = new StaveNote({
+            keys: [restKey],
+            duration: durStr,
+            clef: 'percussion',
+            alignCenter: Boolean(r.isWholeMeasureRest),
+          });
+          if (r.dotted) {
+            Dot.buildAndAttach([vfRest], { all: true });
+          }
+          tickables.push(vfRest);
+          tickedNotes.push({ tick: r.tick, vfNote: vfRest });
+        } else {
+          const ch = item.chord;
+          const baseDur = DURATION_TO_VEX[ch.duration];
+          const durStr = `${baseDur}${ch.dotted ? 'd' : ''}`;
+
+          // Sort notes bottom-to-top by staffSlot (higher slot = lower pitch) for VexFlow chord ordering
+          const sortedNotes = [...ch.notes].sort(
+            (a, b) => DRUM_KIT_MAP[b.piece].staffSlot - DRUM_KIT_MAP[a.piece].staffSlot
+          );
+          const keys = sortedNotes.map((n) => DRUM_VEX_KEY[n.piece]);
+
+          const vfNote = new StaveNote({
+            keys,
+            duration: durStr,
+            clef: 'percussion',
+            stemDirection: stemDir,
+          });
+          // Slightly more compact stems for punchy, balanced drum proportions
+          if (ch.duration !== 'whole') {
+            vfNote.getStem()?.setExtension(-4);
+          }
+
+          if (ch.dotted) {
+            Dot.buildAndAttach([vfNote], { all: true });
+          }
+
+          // Highlight selected note
+          sortedNotes.forEach((n, kIdx) => {
+            if (n.id === selectedNoteId) {
+              vfNote.setKeyStyle(kIdx, { fillStyle: '#2563eb', strokeStyle: '#2563eb' });
+            }
+          });
+
+          // Ghost note parentheses
+          if (sortedNotes.some((n) => n.ghost)) {
+            Parenthesis.buildAndAttach([vfNote]);
+          }
+
+          // Accent >
+          if (sortedNotes.some((n) => n.accent)) {
+            vfNote.addModifier(
+              new Articulation('a>').setPosition(
+                stemDir === 1 ? ModifierPosition.ABOVE : ModifierPosition.BELOW
+              )
+            );
+          }
+
+          // Open (o) / Closed (+) hi-hat articulation
+          const openNote = sortedNotes.find((n) => n.hihatState === 'open');
+          const closedNote = sortedNotes.find((n) => n.hihatState === 'closed');
+          if (openNote) {
+            vfNote.addModifier(new Articulation('ah').setPosition(ModifierPosition.ABOVE));
+          } else if (closedNote) {
+            vfNote.addModifier(new Articulation('a+').setPosition(ModifierPosition.ABOVE));
+          }
+
+          // Flam grace note
+          const flamNote = sortedNotes.find((n) => n.flam);
+          if (flamNote) {
+            const grace = new GraceNote({
+              keys: [DRUM_VEX_KEY[flamNote.piece]],
+              duration: '8',
+              slash: true,
+            });
+            vfNote.addModifier(new GraceNoteGroup([grace], true));
+          }
+
+          if (ch.triplet) {
+            tripletBuf.push(vfNote);
+            if (tripletBuf.length === 3) {
+              flushTriplet();
+            }
+          } else {
+            flushTriplet();
+          }
+
+          tickables.push(vfNote);
+          tickedNotes.push({ tick: ch.tick, vfNote });
+          renderedNotesMeta.push({ vfNote, chord: { ...ch, notes: sortedNotes } });
+        }
+      }
+      flushTriplet();
+
+      const voice = new Voice({
+        numBeats: effectiveTimeSig.beats,
+        beatValue: effectiveTimeSig.beatValue,
+      }).setMode(VoiceMode.SOFT);
+      voice.addTickables(tickables);
+
+      // Automatic publication-grade beaming with proper partial/stub beams & natural slope!
+      const beamGroups =
+        effectiveTimeSig.beatValue === 8 && effectiveTimeSig.beats % 3 === 0
+          ? [new Fraction(3, 8)]
+          : [new Fraction(1, 4)];
+
+      const beams = Beam.generateBeams(tickables, {
+        groups: beamGroups,
+        stemDirection: stemDir,
+        maintainStemDirections: true,
+        flatBeams: true,
+      });
+      // Keep partial/stub secondary beams crisp & beams compact like published drum charts
+      beams.forEach((b) => {
+        b.renderOptions.partialBeamLength = 7;
+        b.renderOptions.minFlatBeamOffset = 10;
+      });
+
+      return { voice, beams, tuplets, tickedNotes };
+    };
+
+    if (measure.isMeasureRepeat) {
+      const repVoice = new Voice({
+        numBeats: effectiveTimeSig.beats,
+        beatValue: effectiveTimeSig.beatValue,
+      }).setMode(VoiceMode.SOFT);
+      repVoice.addTickables([new RepeatNote('1')]);
+      new Formatter().joinVoices([repVoice]).format([repVoice], Math.max(40, noteEndX - noteStartX - 10));
+      repVoice.draw(context, stave);
+    } else {
+      const builtHands = buildVoice(handsLayout.chords, handsLayout.rests, 'hands');
+      const builtFeet = twoVoiceMode
+        ? buildVoice(feetLayout.chords, feetLayout.rests, 'feet')
+        : null;
+
+      const builtList = [builtHands, builtFeet].filter(
+        (b): b is NonNullable<typeof b> => b !== null
+      );
+
+      if (builtList.length > 0) {
+        const voices = builtList.map((b) => b.voice);
+        const formatWidth = Math.max(40, noteEndX - noteStartX - 2);
+        new Formatter({ softmaxFactor: 100 }).joinVoices(voices).format(voices, formatWidth);
+
+        // Equal-beat proportional X placement (matches reference drum notation where
+        // each quarter-note beat has equal width, so 8th notes are ~2x wider than 16th notes)
+        // with collision-safe minimum spacing for dense 16th/32nd fills.
+        const isSingleWholeRest =
+          builtList.length === 1 &&
+          handsLayout.chords.length === 0 &&
+          handsLayout.rests.length === 1 &&
+          handsLayout.rests[0].isWholeMeasureRest;
+
+        if (!isSingleWholeRest) {
+          const tickContextsByTick = new Map<number, Set<ReturnType<StaveNote['getTickContext']>>>();
+          for (const b of builtList) {
+            for (const tn of b.tickedNotes) {
+              const tc = tn.vfNote.getTickContext();
+              if (!tc) continue;
+              const set = tickContextsByTick.get(tn.tick) ?? new Set();
+              set.add(tc);
+              tickContextsByTick.set(tn.tick, set);
+            }
+          }
+
+          const sortedTicks = Array.from(tickContextsByTick.keys()).sort((a, b) => a - b);
+          if (sortedTicks.length > 0) {
+            const leftInset = 8;
+            const rightLimit = Math.max(leftInset + 20, formatWidth - 8);
+            const totalSpan = rightLimit - leftInset;
+
+            // Whole-measure √2 optical spacing (standard MuseScore/LilyPond engraving law):
+            // Every 8th note in the measure has the exact same width, every 16th note has
+            // the exact same width (8th = √2 ≈ 1.41x of 16th), with a tiny beat-boundary nudge.
+            const beatTicks = (48 * 4) / effectiveTimeSig.beatValue;
+            const segWeights: number[] = [];
+
+            if (sortedTicks[0] > 0) {
+              segWeights.push(Math.pow(sortedTicks[0], 0.5));
+            }
+            for (let i = 0; i < sortedTicks.length; i++) {
+              const t = sortedTicks[i];
+              const nextT = i + 1 < sortedTicks.length ? sortedTicks[i + 1] : measureTicks;
+              const dur = Math.max(1, nextT - t);
+              const crossesBeat =
+                i + 1 < sortedTicks.length &&
+                Math.floor(t / beatTicks) !== Math.floor(nextT / beatTicks);
+              segWeights.push(Math.pow(dur, 0.5) + (crossesBeat ? 0.35 : 0));
+            }
+
+            const totalW = segWeights.reduce((a, b) => a + b, 0);
+            let accumW = sortedTicks[0] > 0 ? segWeights[0] : 0;
+            let segPtr = sortedTicks[0] > 0 ? 1 : 0;
+
+            const xs = sortedTicks.map(() => {
+              const x = leftInset + (accumW / totalW) * totalSpan;
+              accumW += segWeights[segPtr++];
+              return x;
+            });
+
+            // Prevent overlapping noteheads on very dense 16th/32nd passages
+            const minGap = Math.min(13.5, totalSpan / Math.max(1, sortedTicks.length));
+            for (let i = 1; i < xs.length; i++) {
+              if (xs[i] < xs[i - 1] + minGap) {
+                xs[i] = xs[i - 1] + minGap;
+              }
+            }
+            if (xs[xs.length - 1] > rightLimit) {
+              xs[xs.length - 1] = rightLimit;
+              for (let i = xs.length - 2; i >= 0; i--) {
+                if (xs[i] > xs[i + 1] - minGap) {
+                  xs[i] = xs[i + 1] - minGap;
+                }
+              }
+            }
+
+            sortedTicks.forEach((t, idx) => {
+              const tcs = tickContextsByTick.get(t)!;
+              tcs.forEach((tc) => tc.setX(xs[idx]));
+            });
+          }
+        }
+
+        for (const b of builtList) {
+          b.voice.draw(context, stave);
+          b.beams.forEach((beam) => beam.setContext(context).draw());
+          b.tuplets.forEach((tuplet) => tuplet.setContext(context).draw());
+          for (const tn of b.tickedNotes) {
+            if (!tickToXMap.has(tn.tick)) {
+              tickToXMap.set(tn.tick, (tn.vfNote.getAbsoluteX() + 5) * VF_SCALE_X);
+            }
+          }
+        }
       }
     }
-    return set;
-  }, [handsLayout.beamGroups, feetLayout.beamGroups]);
+
+    // Build sorted (tick, x) anchors for accurate cursor/hover/playhead alignment
+    const scaledStartX = noteStartX * VF_SCALE_X;
+    const scaledEndX = noteEndX * VF_SCALE_X;
+    const anchors: TickAnchor[] = [];
+    if (!tickToXMap.has(0)) {
+      anchors.push({ tick: 0, x: scaledStartX + 12 });
+    }
+    Array.from(tickToXMap.entries())
+      .sort((a, b) => a[0] - b[0])
+      .forEach(([tick, x]) => anchors.push({ tick, x }));
+    anchors.push({ tick: measureTicks, x: scaledEndX - 6 });
+
+    // Extract clickable note hitboxes
+    const hitNotes: HitNote[] = [];
+    for (const meta of renderedNotesMeta) {
+      const x = (meta.vfNote.getAbsoluteX() + 5) * VF_SCALE_X;
+      const ys = meta.vfNote.getYs();
+      meta.chord.notes.forEach((n, idx) => {
+        const y =
+          ys[idx] !== undefined
+            ? ys[idx] * VF_SCALE_Y
+            : topLineY + (DRUM_KIT_MAP[n.piece].staffSlot * LINE_SPACING * VF_SCALE_Y) / 2;
+        hitNotes.push({ id: n.id, x, y });
+      });
+    }
+
+    setGeom({
+      topLineY,
+      bottomLineY,
+      noteStartX: scaledStartX,
+      noteEndX: scaledEndX,
+      anchors,
+      hitNotes,
+    });
+  }, [
+    measure,
+    width,
+    isFirstInSystem,
+    isLastMeasure,
+    effectiveTimeSig,
+    showTimeSig,
+    twoVoiceMode,
+    selectedNoteId,
+    handsLayout,
+    feetLayout,
+    measureTicks,
+    fontReadyTick,
+  ]);
+
+  const scaledLineSpacing = LINE_SPACING * VF_SCALE_Y;
+  const slotToY = (slot: number) => geom.topLineY + (slot * scaledLineSpacing) / 2;
+  const yToSlot = (y: number) =>
+    Math.max(-2, Math.min(9, Math.round(((y - geom.topLineY) * 2) / scaledLineSpacing)));
+
+  const tickToX = (tick: number) =>
+    interpolateX(tick, geom.anchors, geom.noteStartX + 12, geom.noteEndX - 6, measureTicks);
 
   const computeGridHit = (e: React.MouseEvent<SVGSVGElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -143,9 +632,14 @@ export const MeasureSvg: React.FC<MeasureSvgProps> = ({
     const y = (e.clientY - rect.top) * scaleY;
 
     const stepTicks = Math.max(6, getDurationTicks(activeDuration, activeDotted, activeTriplet));
-    const relX = Math.max(0, Math.min(usableWidth - 1, x - leftPad));
-    const rawTick = (relX / usableWidth) * measureTicks;
-    let snappedTick = Math.floor(rawTick / stepTicks) * stepTicks;
+    const rawTick = inverseInterpolateTick(
+      x,
+      geom.anchors,
+      geom.noteStartX + 12,
+      geom.noteEndX - 6,
+      measureTicks
+    );
+    let snappedTick = Math.round(rawTick / stepTicks) * stepTicks;
     if (snappedTick >= measureTicks) {
       snappedTick = Math.max(0, measureTicks - stepTicks);
     }
@@ -185,681 +679,208 @@ export const MeasureSvg: React.FC<MeasureSvgProps> = ({
     }
   };
 
-  const renderNoteHead = (
-    note: DrumNote,
-    x: number,
-    y: number,
-    isSelected: boolean,
-    isGhostPreview = false
-  ) => {
-    const def = DRUM_KIT_MAP[note.piece];
-    const fill = isGhostPreview
-      ? 'rgba(37, 99, 235, 0.55)'
-      : isSelected
-      ? '#2563eb'
-      : '#111827';
-    const stroke = fill;
-    const isHollow = note.duration === 'whole' || note.duration === 'half';
-
+  const renderGhostPreviewHead = (piece: DrumPieceId, x: number, y: number) => {
+    const def = DRUM_KIT_MAP[piece];
+    const color = 'rgba(37, 99, 235, 0.55)';
     return (
-      <g
-        key={note.id}
-        className={isGhostPreview ? 'pointer-events-none' : 'cursor-pointer'}
-        onClick={(e) => {
-          if (isGhostPreview) return;
-          if (editorMode === 'select') {
-            e.stopPropagation();
-            onSelectNote(measureIndex, note.id);
-          }
-        }}
-        onContextMenu={(e) => {
-          if (isGhostPreview) return;
-          e.preventDefault();
-          e.stopPropagation();
-          onDeleteNote(measureIndex, note.id);
-        }}
-      >
-        {/* Ledger line for Crash (slot <= -2) */}
+      <g className="pointer-events-none">
         {def.staffSlot <= -2 && (
-          <line
-            x1={x - 9}
-            y1={slotToY(-2)}
-            x2={x + 9}
-            y2={slotToY(-2)}
-            stroke={isGhostPreview ? 'rgba(37,99,235,0.4)' : '#111827'}
-            strokeWidth={1.1}
-          />
+          <line x1={x - 9} y1={slotToY(-2)} x2={x + 9} y2={slotToY(-2)} stroke={color} strokeWidth={1.2} />
         )}
-
-        {/* Flam grace note */}
-        {note.flam && !isGhostPreview && (
-          <g>
-            <ellipse
-              cx={x - 10}
-              cy={y + 1}
-              rx={2.7}
-              ry={2}
-              transform={`rotate(-18 ${x - 10} ${y + 1})`}
-              fill={fill}
-            />
-            <line x1={x - 7.5} y1={y + 1} x2={x - 7.5} y2={y - 12} stroke={stroke} strokeWidth={1} />
-            <line x1={x - 11} y1={y - 5} x2={x - 4.5} y2={y - 10} stroke={stroke} strokeWidth={1} />
-            <path
-              d={`M ${x - 9} ${y + 4} Q ${x - 5} ${y + 7} ${x - 3} ${y + 3}`}
-              fill="none"
-              stroke={stroke}
-              strokeWidth={0.9}
-            />
-          </g>
-        )}
-
-        {/* Ghost note parentheses */}
-        {note.ghost && (
-          <g fill="none" stroke={stroke} strokeWidth={1.1}>
-            <path d={`M ${x - 7.5} ${y - 4.5} Q ${x - 10.5} ${y} ${x - 7.5} ${y + 4.5}`} />
-            <path d={`M ${x + 7.5} ${y - 4.5} Q ${x + 10.5} ${y} ${x + 7.5} ${y + 4.5}`} />
-          </g>
-        )}
-
-        {/* Actual Notehead shape */}
         {def.noteHead === 'normal' && (
-          <ellipse
-            cx={x}
-            cy={y}
-            rx={5.1}
-            ry={3.6}
-            transform={`rotate(-18 ${x} ${y})`}
-            fill={isHollow ? '#ffffff' : fill}
-            stroke={stroke}
-            strokeWidth={isHollow ? 1.6 : 0.6}
-          />
+          <ellipse cx={x} cy={y} rx={5.2} ry={3.7} transform={`rotate(-20 ${x} ${y})`} fill={color} />
         )}
         {def.noteHead === 'x' && (
-          <g stroke={stroke} strokeWidth={1.75} strokeLinecap="round">
+          <g stroke={color} strokeWidth={1.8} strokeLinecap="round">
             <line x1={x - 4.2} y1={y - 4.2} x2={x + 4.2} y2={y + 4.2} />
             <line x1={x + 4.2} y1={y - 4.2} x2={x - 4.2} y2={y + 4.2} />
           </g>
         )}
         {def.noteHead === 'x-circled' && (
-          <g stroke={stroke} strokeLinecap="round">
-            <circle cx={x} cy={y} r={6.1} fill="none" strokeWidth={1.25} />
+          <g stroke={color} strokeLinecap="round">
+            <circle cx={x} cy={y} r={6.1} fill="none" strokeWidth={1.3} />
             <line x1={x - 3.8} y1={y - 3.8} x2={x + 3.8} y2={y + 3.8} strokeWidth={1.6} />
             <line x1={x + 3.8} y1={y - 3.8} x2={x - 3.8} y2={y + 3.8} strokeWidth={1.6} />
           </g>
         )}
         {def.noteHead === 'diamond' && (
           <polygon
-            points={`${x},${y - 4.5} ${x + 5.2},${y} ${x},${y + 4.5} ${x - 5.2},${y}`}
-            fill={isHollow ? '#ffffff' : fill}
-            stroke={stroke}
-            strokeWidth={1.4}
+            points={`${x},${y - 4.6} ${x + 5.2},${y} ${x},${y + 4.6} ${x - 5.2},${y}`}
+            fill={color}
           />
-        )}
-
-        {/* Augmentation Dot */}
-        {note.dotted && <circle cx={x + 8.5} cy={y - 1} r={1.8} fill={fill} />}
-
-        {/* Accent > */}
-        {note.accent && (
-          <path
-            d={`M ${x - 4.5} ${TOP_LINE_Y - 24} L ${x + 4.5} ${TOP_LINE_Y - 21} L ${x - 4.5} ${TOP_LINE_Y - 18}`}
-            fill="none"
-            stroke={stroke}
-            strokeWidth={1.5}
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        )}
-
-        {/* Open (o) / Closed (+) Hi-Hat Articulation */}
-        {note.hihatState === 'open' && (
-          <circle
-            cx={x}
-            cy={TOP_LINE_Y - 14}
-            r={3.2}
-            fill="none"
-            stroke={stroke}
-            strokeWidth={1.3}
-          />
-        )}
-        {note.hihatState === 'closed' && (
-          <g stroke={stroke} strokeWidth={1.4} strokeLinecap="round">
-            <line x1={x - 3.2} y1={TOP_LINE_Y - 14} x2={x + 3.2} y2={TOP_LINE_Y - 14} />
-            <line x1={x} y1={TOP_LINE_Y - 17.2} x2={x} y2={TOP_LINE_Y - 10.8} />
-          </g>
         )}
       </g>
     );
   };
 
-  const getStemTipY = (chord: ChordEvent): number => {
-    const isUp = !twoVoiceMode || chord.voice === 'hands';
-    if (isUp) {
-      return Math.min(TOP_LINE_Y - 20, slotToY(chord.minSlot) - 24);
-    }
-    return Math.max(BOTTOM_LINE_Y + 24, slotToY(chord.maxSlot) + 24);
-  };
-
-  const renderChordsAndStems = (chords: ChordEvent[]) => {
-    return chords.map((ch) => {
-      const x = tickToX(ch.tick);
-      const isUp = !twoVoiceMode || ch.voice === 'hands';
-      const stemX = isUp ? x + 4.6 : x - 4.6;
-      const isWhole = ch.duration === 'whole';
-      const isBeamed = beamedChordKeys.has(`${ch.voice}:${ch.tick}`);
-      const beamCount = DURATION_MAP[ch.duration].beamCount;
-      const startY = isUp ? slotToY(ch.maxSlot) : slotToY(ch.minSlot);
-      const tipY = getStemTipY(ch);
-
-      return (
-        <g key={`${ch.voice}_${ch.tick}`}>
-          {/* Stem (skip for whole notes; beamed chords have stems drawn inside renderBeamGroups) */}
-          {!isWhole && !isBeamed && (
-            <>
-              <line
-                x1={stemX}
-                y1={startY}
-                x2={stemX}
-                y2={tipY}
-                stroke="#111827"
-                strokeWidth={1.35}
-              />
-              {/* Unbeamed flags */}
-              {beamCount > 0 &&
-                Array.from({ length: beamCount }).map((_, fi) => {
-                  const fy = isUp ? tipY + fi * 5.5 : tipY - fi * 5.5;
-                  const dir = isUp ? 1 : -1;
-                  return (
-                    <path
-                      key={fi}
-                      d={`M ${stemX} ${fy} C ${stemX + 6} ${fy + 3 * dir}, ${stemX + 8} ${fy + 9 * dir}, ${stemX + 3.5} ${fy + 13 * dir}`}
-                      fill="none"
-                      stroke="#111827"
-                      strokeWidth={1.8}
-                      strokeLinecap="round"
-                    />
-                  );
-                })}
-            </>
-          )}
-
-          {/* Noteheads in this chord */}
-          {ch.notes.map((note) => {
-            const ny = slotToY(DRUM_KIT_MAP[note.piece].staffSlot);
-            return renderNoteHead(note, x, ny, note.id === selectedNoteId);
-          })}
-        </g>
-      );
-    });
-  };
-
-  const renderBeamGroups = (groups: BeamGroup[]) => {
-    return groups.map((group, gi) => {
-      const isUp = !twoVoiceMode || group.voice === 'hands';
-      const first = group.chords[0];
-      const last = group.chords[group.chords.length - 1];
-      const x1 = tickToX(first.tick) + (isUp ? 4.6 : -4.6);
-      const x2 = tickToX(last.tick) + (isUp ? 4.6 : -4.6);
-
-      // Compute uniform horizontal beam Y that clears every chord in the group
-      const beamY = isUp
-        ? Math.min(...group.chords.map((c) => getStemTipY(c)))
-        : Math.max(...group.chords.map((c) => getStemTipY(c)));
-
-      const dir = isUp ? 1 : -1;
-      const beamGap = 5.5;
-
-      // Sub-beam helper for 16th (level 2) & 32nd (level 3)
-      const renderBeamLevel = (level: number) => {
-        const yOffset = (level - 1) * beamGap * dir;
-        const y = beamY + yOffset;
-        const segments: React.ReactNode[] = [];
-        let segStart: number | null = null;
-
-        for (let i = 0; i < group.chords.length; i++) {
-          const hasLevel = DURATION_MAP[group.chords[i].duration].beamCount >= level;
-          if (hasLevel && segStart === null) {
-            segStart = i;
-          }
-          const isEnd = i === group.chords.length - 1;
-          const nextHas = !isEnd && DURATION_MAP[group.chords[i + 1].duration].beamCount >= level;
-
-          if (segStart !== null && (!nextHas || isEnd)) {
-            const sx1 = tickToX(group.chords[segStart].tick) + (isUp ? 4.6 : -4.6);
-            if (segStart === i) {
-              // Single note needs a partial stub beam
-              const stubDir = i === group.chords.length - 1 ? -1 : 1;
-              segments.push(
-                <line
-                  key={`b_${level}_${i}`}
-                  x1={sx1}
-                  y1={y}
-                  x2={sx1 + 9 * stubDir}
-                  y2={y}
-                  stroke="#111827"
-                  strokeWidth={3.2}
-                />
-              );
-            } else {
-              const sx2 = tickToX(group.chords[i].tick) + (isUp ? 4.6 : -4.6);
-              segments.push(
-                <line
-                  key={`b_${level}_${i}`}
-                  x1={sx1}
-                  y1={y}
-                  x2={sx2}
-                  y2={y}
-                  stroke="#111827"
-                  strokeWidth={3.2}
-                />
-              );
-            }
-            segStart = null;
-          }
-        }
-        return segments;
-      };
-
-      return (
-        <g key={`bg_${group.voice}_${gi}`}>
-          {/* Stems from each chord up/down to beamY */}
-          {group.chords.map((ch) => {
-            const sx = tickToX(ch.tick) + (isUp ? 4.6 : -4.6);
-            const startY = isUp ? slotToY(ch.maxSlot) : slotToY(ch.minSlot);
-            return (
-              <line
-                key={`st_${ch.tick}`}
-                x1={sx}
-                y1={startY}
-                x2={sx}
-                y2={beamY}
-                stroke="#111827"
-                strokeWidth={1.35}
-              />
-            );
-          })}
-
-          {/* Primary 8th beam */}
-          <line x1={x1} y1={beamY} x2={x2} y2={beamY} stroke="#111827" strokeWidth={3.5} />
-          {/* Secondary 16th beam */}
-          {renderBeamLevel(2)}
-          {/* Tertiary 32nd beam */}
-          {renderBeamLevel(3)}
-
-          {/* Triplet '3' numeral */}
-          {group.isTripletGroup && (
-            <text
-              x={(x1 + x2) / 2}
-              y={isUp ? beamY - 5 : beamY + 13}
-              textAnchor="middle"
-              fontSize={10.5}
-              fontWeight="bold"
-              fontStyle="italic"
-              fill="#111827"
-            >
-              3
-            </text>
-          )}
-        </g>
-      );
-    });
-  };
-
-  const renderRests = (rests: RestEvent[]) => {
-    return rests.map((r, i) => {
-      const x = r.isWholeMeasureRest ? leftPad + usableWidth / 2 : tickToX(r.tick);
-      const baseY = twoVoiceMode && r.voice === 'feet' ? BOTTOM_LINE_Y - 8 : TOP_LINE_Y + 20;
-
-      return (
-        <g key={`rest_${r.voice}_${r.tick}_${i}`} opacity={0.85}>
-          {r.duration === 'whole' && (
-            <rect x={x - 6} y={TOP_LINE_Y + LINE_SPACING} width={12} height={4.5} fill="#1f2937" />
-          )}
-          {r.duration === 'half' && (
-            <rect
-              x={x - 6}
-              y={TOP_LINE_Y + 2 * LINE_SPACING - 4.5}
-              width={12}
-              height={4.5}
-              fill="#1f2937"
-            />
-          )}
-          {r.duration === 'quarter' && (
-            <path
-              d={`M ${x - 2.5} ${baseY - 10} L ${x + 3.5} ${baseY - 4} L ${x - 2} ${baseY + 2} L ${x + 3.5} ${baseY + 7} C ${x - 1} ${baseY + 6}, ${x - 3} ${baseY + 10}, ${x + 1.5} ${baseY + 12}`}
-              fill="none"
-              stroke="#1f2937"
-              strokeWidth={2}
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          )}
-          {(r.duration === 'eighth' ||
-            r.duration === 'sixteenth' ||
-            r.duration === 'thirtysecond') && (
-            <g stroke="#1f2937" fill="#1f2937">
-              <circle cx={x - 2} cy={baseY - 4} r={2.1} />
-              <path
-                d={`M ${x - 1} ${baseY - 3} Q ${x + 4} ${baseY - 2} ${x + 4} ${baseY - 7} L ${x - 1.5} ${baseY + 9}`}
-                fill="none"
-                strokeWidth={1.6}
-                strokeLinecap="round"
-              />
-              {(r.duration === 'sixteenth' || r.duration === 'thirtysecond') && (
-                <>
-                  <circle cx={x - 3.5} cy={baseY + 2} r={1.9} />
-                  <path
-                    d={`M ${x - 2.5} ${baseY + 3} Q ${x + 2} ${baseY + 4} ${x + 2.5} ${baseY - 1}`}
-                    fill="none"
-                    strokeWidth={1.5}
-                  />
-                </>
-              )}
-              {r.duration === 'thirtysecond' && <circle cx={x - 5} cy={baseY + 7.5} r={1.7} />}
-            </g>
-          )}
-          {r.dotted && <circle cx={x + 7.5} cy={baseY - 3} r={1.6} fill="#1f2937" />}
-        </g>
-      );
-    });
-  };
-
   return (
-    <svg
-      width={width}
-      height={MEASURE_HEIGHT}
-      viewBox={`0 0 ${width} ${MEASURE_HEIGHT}`}
-      className="select-none overflow-visible shrink-0"
-      onMouseMove={handleMouseMove}
-      onMouseLeave={handleMouseLeave}
-      onClick={handleClick}
+    <div
+      className="measure-svg-wrapper"
+      style={{ position: 'relative', width, height: MEASURE_HEIGHT, flexShrink: 0 }}
     >
-      {/* Background highlight for selected measure or loop range */}
-      {isInLoopRange && (
-        <rect
-          x={0}
-          y={TOP_LINE_Y - 12}
-          width={width}
-          height={BOTTOM_LINE_Y - TOP_LINE_Y + 24}
-          fill="rgba(16, 185, 129, 0.08)"
-          className="no-print"
-        />
-      )}
-      {isSelectedMeasure && (
-        <rect
-          x={1}
-          y={TOP_LINE_Y - 14}
-          width={width - 2}
-          height={BOTTOM_LINE_Y - TOP_LINE_Y + 28}
-          rx={3}
-          fill="rgba(37, 99, 235, 0.05)"
-          stroke="rgba(37, 99, 235, 0.45)"
-          strokeWidth={1.2}
-          strokeDasharray="4 2"
-          className="no-print"
-        />
-      )}
+      {/* VexFlow Publication-Grade Bravura Engraving Layer */}
+      <div
+        ref={vfContainerRef}
+        className="vexflow-layer"
+        style={{ width, height: MEASURE_HEIGHT, pointerEvents: 'none' }}
+      />
 
-      {/* Measure Number (shown on first measure of each line, or every 4 bars) */}
-      {(isFirstInSystem || measureIndex % 4 === 0) && (
-        <text
-          x={3}
-          y={TOP_LINE_Y - 22}
-          fontSize={10}
-          fill="#6b7280"
-          fontFamily="ui-sans-serif, system-ui, sans-serif"
-        >
-          {measureIndex + 1}
-        </text>
-      )}
-
-      {/* Section Label (Intro, Verse, Chorus...) */}
-      {measure.sectionLabel && (
-        <g transform={`translate(${leftPad - 4}, 14)`}>
+      {/* Interactive Overlay Layer (Selection, Input Cursor, Hover Preview, Playhead, Section Label) */}
+      <svg
+        width={width}
+        height={MEASURE_HEIGHT}
+        viewBox={`0 0 ${width} ${MEASURE_HEIGHT}`}
+        style={{ position: 'absolute', inset: 0, overflow: 'visible' }}
+        className="select-none"
+        onMouseMove={handleMouseMove}
+        onMouseLeave={handleMouseLeave}
+        onClick={handleClick}
+      >
+        {/* Loop range tint */}
+        {isInLoopRange && (
           <rect
-            x={-4}
-            y={-11}
-            width={Math.max(44, measure.sectionLabel.length * 8.2 + 12)}
-            height={17}
-            rx={3}
-            fill="#1e293b"
+            x={0}
+            y={geom.topLineY - 12}
+            width={width}
+            height={geom.bottomLineY - geom.topLineY + 24}
+            fill="rgba(16, 185, 129, 0.08)"
+            className="no-print pointer-events-none"
           />
+        )}
+
+        {/* Selected measure subtle frame */}
+        {isSelectedMeasure && (
+          <rect
+            x={1}
+            y={geom.topLineY - 14}
+            width={width - 2}
+            height={geom.bottomLineY - geom.topLineY + 28}
+            rx={3}
+            fill="rgba(37, 99, 235, 0.045)"
+            stroke="rgba(37, 99, 235, 0.4)"
+            strokeWidth={1.1}
+            strokeDasharray="4 2"
+            className="no-print pointer-events-none"
+          />
+        )}
+
+        {/* Measure number */}
+        {(isFirstInSystem || measureIndex % 4 === 0) && (
           <text
-            x={2}
-            y={1}
-            fontSize={11}
-            fontWeight={700}
-            fill="#ffffff"
+            x={3}
+            y={geom.topLineY - 22}
+            fontSize={10}
+            fill="#6b7280"
             fontFamily="ui-sans-serif, system-ui, sans-serif"
+            className="pointer-events-none"
           >
-            {measure.sectionLabel}
+            {measureIndex + 1}
           </text>
-        </g>
-      )}
+        )}
 
-      {/* Mid-song Tempo Change marker */}
-      {measure.tempo && (
-        <text
-          x={measure.sectionLabel ? leftPad + 72 : leftPad}
-          y={16}
-          fontSize={11.5}
-          fontWeight={700}
-          fill="#111827"
-          fontFamily="Georgia, serif"
-        >
-          ♩ = {measure.tempo}
-        </text>
-      )}
-
-      {/* 1st / 2nd Ending Volta Bracket */}
-      {measure.ending && (
-        <g stroke="#111827" strokeWidth={1.3} fill="none">
-          <path d={`M 2 ${TOP_LINE_Y - 24} L 2 ${TOP_LINE_Y - 38} L ${width - 2} ${TOP_LINE_Y - 38}`} />
-          <text
-            x={8}
-            y={TOP_LINE_Y - 26}
-            fontSize={11}
-            fontWeight={700}
-            fill="#111827"
-            stroke="none"
-          >
-            {measure.ending}.
-          </text>
-        </g>
-      )}
-
-      {/* 5 Horizontal Staff Lines */}
-      {[0, 1, 2, 3, 4].map((line) => (
-        <line
-          key={line}
-          x1={0}
-          y1={TOP_LINE_Y + line * LINE_SPACING}
-          x2={width}
-          y2={TOP_LINE_Y + line * LINE_SPACING}
-          stroke="#1f2937"
-          strokeWidth={1}
-        />
-      ))}
-
-      {/* Subtle Beat Grid Lines in Note Input Mode */}
-      {editorMode === 'input' && !measure.isMeasureRepeat && (
-        <g className="no-print" opacity={0.16}>
-          {Array.from({ length: effectiveTimeSig.beats }).map((_, bi) => {
-            const beatTicks = (48 * 4) / effectiveTimeSig.beatValue;
-            const bx = tickToX(bi * beatTicks);
-            return (
-              <line
-                key={bi}
-                x1={bx}
-                y1={TOP_LINE_Y}
-                x2={bx}
-                y2={BOTTOM_LINE_Y}
-                stroke="#2563eb"
-                strokeWidth={1}
-                strokeDasharray="2 3"
-              />
-            );
-          })}
-        </g>
-      )}
-
-      {/* Left Barline */}
-      <line x1={0.5} y1={TOP_LINE_Y} x2={0.5} y2={BOTTOM_LINE_Y} stroke="#111827" strokeWidth={1.2} />
-
-      {/* Percussion Clef on first measure of every system */}
-      {isFirstInSystem && (
-        <g transform={`translate(10, ${TOP_LINE_Y + LINE_SPACING})`}>
-          <rect x={0} y={0} width={3.6} height={2 * LINE_SPACING} fill="#111827" />
-          <rect x={6.4} y={0} width={3.6} height={2 * LINE_SPACING} fill="#111827" />
-        </g>
-      )}
-
-      {/* Time Signature */}
-      {showTimeSig && (
-        <g
-          transform={`translate(${isFirstInSystem ? 34 : 10}, ${TOP_LINE_Y})`}
-          fontFamily="Georgia, 'Times New Roman', serif"
-          fontWeight={700}
-          fontSize={21}
-          fill="#111827"
-          textAnchor="middle"
-        >
-          <text x={8} y={17.5}>
-            {effectiveTimeSig.beats}
-          </text>
-          <text x={8} y={37.5}>
-            {effectiveTimeSig.beatValue}
-          </text>
-        </g>
-      )}
-
-      {/* Repeat Start ||: */}
-      {measure.repeatStart && (
-        <g transform={`translate(${clefWidth + timeSigWidth + 2}, ${TOP_LINE_Y})`}>
-          <rect x={0} y={0} width={3.5} height={4 * LINE_SPACING} fill="#111827" />
-          <line x1={6.5} y1={0} x2={6.5} y2={4 * LINE_SPACING} stroke="#111827" strokeWidth={1.2} />
-          <circle cx={11} cy={1.5 * LINE_SPACING} r={2} fill="#111827" />
-          <circle cx={11} cy={2.5 * LINE_SPACING} r={2} fill="#111827" />
-        </g>
-      )}
-
-      {/* Right Barline / Repeat End :|| / Final Double Barline */}
-      {measure.repeatEnd ? (
-        <g transform={`translate(${width - 14}, ${TOP_LINE_Y})`}>
-          <circle cx={2} cy={1.5 * LINE_SPACING} r={2} fill="#111827" />
-          <circle cx={2} cy={2.5 * LINE_SPACING} r={2} fill="#111827" />
-          <line x1={6.5} y1={0} x2={6.5} y2={4 * LINE_SPACING} stroke="#111827" strokeWidth={1.2} />
-          <rect x={9.5} y={0} width={4} height={4 * LINE_SPACING} fill="#111827" />
-        </g>
-      ) : isLastMeasure ? (
-        <g transform={`translate(${width - 9}, ${TOP_LINE_Y})`}>
-          <line x1={1} y1={0} x2={1} y2={4 * LINE_SPACING} stroke="#111827" strokeWidth={1.2} />
-          <rect x={4.5} y={0} width={4.2} height={4 * LINE_SPACING} fill="#111827" />
-        </g>
-      ) : (
-        <line
-          x1={width - 0.6}
-          y1={TOP_LINE_Y}
-          x2={width - 0.6}
-          y2={BOTTOM_LINE_Y}
-          stroke="#111827"
-          strokeWidth={1.2}
-        />
-      )}
-
-      {/* Measure Repeat Sign (%) */}
-      {measure.isMeasureRepeat ? (
-        <g transform={`translate(${leftPad + usableWidth / 2}, ${TOP_LINE_Y + 2 * LINE_SPACING})`}>
-          <line x1={-9} y1={10} x2={9} y2={-10} stroke="#111827" strokeWidth={3.2} strokeLinecap="round" />
-          <circle cx={-6.5} cy={-5.5} r={2.4} fill="#111827" />
-          <circle cx={6.5} cy={5.5} r={2.4} fill="#111827" />
-        </g>
-      ) : (
-        <>
-          {/* Rests */}
-          {renderRests(handsLayout.rests)}
-          {renderRests(feetLayout.rests)}
-
-          {/* Beam Groups */}
-          {renderBeamGroups(handsLayout.beamGroups)}
-          {renderBeamGroups(feetLayout.beamGroups)}
-
-          {/* Chords & Stems */}
-          {renderChordsAndStems(handsLayout.chords)}
-          {renderChordsAndStems(feetLayout.chords)}
-        </>
-      )}
-
-      {/* MuseScore-style Blue Note Input Cursor */}
-      {editorMode === 'input' && cursorTick !== null && (
-        <g className="no-print pointer-events-none">
-          <rect
-            x={tickToX(cursorTick) - 7}
-            y={TOP_LINE_Y - 12}
-            width={14}
-            height={BOTTOM_LINE_Y - TOP_LINE_Y + 24}
-            rx={3}
-            fill="rgba(37, 99, 235, 0.14)"
-            stroke="#2563eb"
-            strokeWidth={1.4}
-          />
-        </g>
-      )}
-
-      {/* Hover Ghost Note Preview (Note Input Mode) */}
-      {editorMode === 'input' && hoverInfo && !activeRestMode && (
-        <g className="no-print pointer-events-none">
-          <line
-            x1={hoverInfo.x}
-            y1={TOP_LINE_Y - 10}
-            x2={hoverInfo.x}
-            y2={BOTTOM_LINE_Y + 12}
-            stroke="rgba(37, 99, 235, 0.35)"
-            strokeWidth={1}
-          />
-          {renderNoteHead(
-            {
-              id: 'ghost',
-              tick: hoverInfo.tick,
-              duration: activeDuration,
-              dotted: activeDotted,
-              triplet: activeTriplet,
-              piece: hoverInfo.piece,
-            },
-            hoverInfo.x,
-            hoverInfo.y,
-            false,
-            true
-          )}
-          {/* Small tooltip label */}
-          <g transform={`translate(${hoverInfo.x}, ${BOTTOM_LINE_Y + 26})`}>
-            <rect x={-26} y={-9} width={52} height={15} rx={3} fill="#1e40af" opacity={0.9} />
+        {/* Section label (Intro, Verse, Chorus...) */}
+        {measure.sectionLabel && (
+          <g transform={`translate(${Math.max(18, geom.noteStartX - 6)}, 14)`} className="pointer-events-none">
+            <rect
+              x={-4}
+              y={-11}
+              width={Math.max(44, measure.sectionLabel.length * 8.2 + 12)}
+              height={17}
+              rx={3}
+              fill="#1e293b"
+            />
             <text
-              x={0}
-              y={1.5}
-              textAnchor="middle"
-              fontSize={9.5}
+              x={2}
+              y={1}
+              fontSize={11}
+              fontWeight={700}
               fill="#ffffff"
               fontFamily="ui-sans-serif, system-ui, sans-serif"
             >
-              {DRUM_KIT_MAP[hoverInfo.piece].nameZh}
+              {measure.sectionLabel}
             </text>
           </g>
-        </g>
-      )}
+        )}
 
-      {/* Live Playback Playhead */}
-      {playheadTick !== null && (
-        <line
-          x1={tickToX(playheadTick)}
-          y1={TOP_LINE_Y - 16}
-          x2={tickToX(playheadTick)}
-          y2={BOTTOM_LINE_Y + 18}
-          stroke="#10b981"
-          strokeWidth={2.4}
-          className="no-print pointer-events-none"
-        />
-      )}
-    </svg>
+        {/* Interactive hit targets on each rendered note (left-click select in Select mode, right-click delete always) */}
+        {geom.hitNotes.map((hn) => (
+          <circle
+            key={hn.id}
+            cx={hn.x}
+            cy={hn.y}
+            r={7.5}
+            fill="transparent"
+            className="cursor-pointer no-print"
+            onClick={(e) => {
+              if (editorMode === 'select') {
+                e.stopPropagation();
+                onSelectNote(measureIndex, hn.id);
+              }
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onDeleteNote(measureIndex, hn.id);
+            }}
+          />
+        ))}
+
+        {/* MuseScore-style Blue Note Input Cursor */}
+        {editorMode === 'input' && cursorTick !== null && (
+          <rect
+            x={tickToX(cursorTick) - 7}
+            y={geom.topLineY - 12}
+            width={14}
+            height={geom.bottomLineY - geom.topLineY + 24}
+            rx={3}
+            fill="rgba(37, 99, 235, 0.13)"
+            stroke="#2563eb"
+            strokeWidth={1.35}
+            className="no-print pointer-events-none"
+          />
+        )}
+
+        {/* Hover Ghost Note Preview */}
+        {editorMode === 'input' && hoverInfo && !activeRestMode && (
+          <g className="no-print pointer-events-none">
+            <line
+              x1={hoverInfo.x}
+              y1={geom.topLineY - 10}
+              x2={hoverInfo.x}
+              y2={geom.bottomLineY + 12}
+              stroke="rgba(37, 99, 235, 0.35)"
+              strokeWidth={1}
+            />
+            {renderGhostPreviewHead(hoverInfo.piece, hoverInfo.x, hoverInfo.y)}
+            <g transform={`translate(${hoverInfo.x}, ${geom.bottomLineY + 28})`}>
+              <rect x={-26} y={-9} width={52} height={15} rx={3} fill="#1e40af" opacity={0.9} />
+              <text
+                x={0}
+                y={1.5}
+                textAnchor="middle"
+                fontSize={9.5}
+                fill="#ffffff"
+                fontFamily="ui-sans-serif, system-ui, sans-serif"
+              >
+                {DRUM_KIT_MAP[hoverInfo.piece].nameZh}
+              </text>
+            </g>
+          </g>
+        )}
+
+        {/* Live Playback Playhead */}
+        {playheadTick !== null && (
+          <line
+            x1={tickToX(playheadTick)}
+            y1={geom.topLineY - 16}
+            x2={tickToX(playheadTick)}
+            y2={geom.bottomLineY + 18}
+            stroke="#10b981"
+            strokeWidth={2.4}
+            className="no-print pointer-events-none"
+          />
+        )}
+      </svg>
+    </div>
   );
 };

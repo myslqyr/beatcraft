@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   CursorPosition,
   DrumPieceId,
@@ -32,7 +32,7 @@ interface ScoreSheetProps {
   onAddMeasure: () => void;
 }
 
-const SHEET_CONTENT_WIDTH = 860; // Clean A4 proportion
+const SHEET_CONTENT_WIDTH = 1160; // Spacious horizontal width so every quarter-note beat feels wide and balanced
 
 export const ScoreSheet: React.FC<ScoreSheetProps> = ({
   score,
@@ -56,6 +56,18 @@ export const ScoreSheet: React.FC<ScoreSheetProps> = ({
   onDeleteNote,
   onAddMeasure,
 }) => {
+  const [fontReadyTick, setFontReadyTick] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    document.fonts?.ready.then(() => {
+      if (active) setFontReadyTick((t) => t + 1);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const perLine = Math.max(1, Math.min(6, score.measuresPerLine));
 
   // Split measures into systems (rows)
@@ -129,10 +141,39 @@ export const ScoreSheet: React.FC<ScoreSheetProps> = ({
         {/* Systems (Staff Lines) */}
         <div className="sheet-systems">
           {systems.map((rowIndices, sysIdx) => {
-            // Give first measure in system slightly more width for Clef + TimeSig
-            const count = rowIndices.length;
-            const extraFirst = count > 1 ? 34 : 0;
-            const baseWidth = Math.floor((SHEET_CONTENT_WIDTH - extraFirst) / count);
+            // MuseScore-style proportional measure widths:
+            // Give denser measures (e.g. 16th-note fills) more horizontal room so 8th notes
+            // always remain visibly wider than 16th notes, plus fixed overhead for clef/time-sig.
+            const overheads = rowIndices.map((mIdx, posInRow) => {
+              const m = score.measures[mIdx];
+              let extra = 0;
+              if (posInRow === 0) extra += 30; // Percussion clef
+              if (mIdx === 0 || Boolean(m.timeSignature)) extra += 28; // Time signature
+              if (m.repeatStart) extra += 12;
+              if (m.repeatEnd) extra += 12;
+              return extra;
+            });
+
+            const weights = rowIndices.map((mIdx) => {
+              const m = score.measures[mIdx];
+              if (m.isMeasureRepeat || m.notes.length === 0) return 7;
+              const uniqueTicks = new Set(m.notes.map((n) => n.tick)).size;
+              // Scale smoothly so a 13-column 16th fill gets noticeably more width than an 8-column groove
+              return Math.max(8, uniqueTicks * 1.15 + 2);
+            });
+
+            const totalOverhead = overheads.reduce((a, b) => a + b, 0);
+            const totalWeight = weights.reduce((a, b) => a + b, 0);
+            const distributable = Math.max(200, SHEET_CONTENT_WIDTH - totalOverhead);
+
+            const measureWidths = rowIndices.map((_, posInRow) =>
+              Math.floor(overheads[posInRow] + (distributable * weights[posInRow]) / totalWeight)
+            );
+            // Absorb rounding remainder into last measure so every system row aligns flush right
+            const sumW = measureWidths.reduce((a, b) => a + b, 0);
+            if (measureWidths.length > 0) {
+              measureWidths[measureWidths.length - 1] += SHEET_CONTENT_WIDTH - sumW;
+            }
 
             return (
               <div key={sysIdx} className="sheet-system-row">
@@ -141,7 +182,7 @@ export const ScoreSheet: React.FC<ScoreSheetProps> = ({
                   const isFirstInSystem = posInRow === 0;
                   const effectiveTs = getEffectiveTimeSignature(score, mIdx);
                   const showTimeSig = mIdx === 0 || Boolean(measure.timeSignature);
-                  const width = isFirstInSystem ? baseWidth + extraFirst : baseWidth;
+                  const width = measureWidths[posInRow];
 
                   const isInLoopRange =
                     loopRange.enabled &&
@@ -176,6 +217,7 @@ export const ScoreSheet: React.FC<ScoreSheetProps> = ({
                           ? playhead.tick
                           : null
                       }
+                      fontReadyTick={fontReadyTick}
                       onSelectMeasure={onSelectMeasure}
                       onSelectNote={onSelectNote}
                       onPlaceNote={onPlaceNote}
